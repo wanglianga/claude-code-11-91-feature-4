@@ -206,3 +206,8 @@ details summary { cursor: pointer; color: var(--brand); font-weight: 600; }
   margin-bottom: 12px;
 }
 .pool-hero .big { font-size: 26px; font-weight: 800; color: var(--brand); }
+
+/* 财务流水等嵌套小表 */
+table.mini { font-size: 12px; margin-top: 6px; }
+table.mini th, table.mini td { padding: 4px 6px; }
+table.mini input, table.mini select { padding: 4px 6px; }

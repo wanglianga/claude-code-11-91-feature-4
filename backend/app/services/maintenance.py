@@ -17,21 +17,27 @@ from sqlalchemy.orm import Session
 
 from ..enums import (
     HOLDING_STATUSES,
+    FeeDecision,
     ImpactDecision,
+    LedgerDirection,
+    LedgerEntryType,
+    LedgerStatus,
     MaintenanceKind,
     ReservationStatus,
     ServiceActionKind,
 )
 from ..models import (
     Connector,
+    LedgerEntry,
     MaintenanceWindow,
     Reservation,
     ServiceAction,
     Vehicle,
 )
 from ..schemas import MaintenanceCreate, MaintenanceRecover, ServiceActionCreate
+from . import fees, payments
 from .capacity import _overlap, _window_end, build_segments
-from .reservation import _add_event
+from .events import add_event as _add_event
 
 LOCK_NS_CONNECTOR = 91003
 LOCK_NS_SITE = 91001
@@ -216,8 +222,65 @@ def _assess_impacts(db: Session, mw: MaintenanceWindow) -> list[dict]:
             "overlap": [overlap_start, overlap_end],
             "reason": reason_parts,
         })
+        # 设备故障导致订单无法按约履行 -> 占位费免罚（业务事实驱动，与支付回执无关）
+        if (
+            mw.kind == MaintenanceKind.OUTAGE
+            and decision in (ImpactDecision.NEEDS_RESELECTION, ImpactDecision.MANUAL_CONTACT)
+            and r.payment_mode is not None
+            and r.fee_decision in (None, FeeDecision.PENDING)
+        ):
+            payments.on_fault_exempt(
+                db, r,
+                f"站点设备停用（维护窗口 #{mw.id}）导致本单无法按约履行，按规则免罚",
+            )
     db.flush()
+    # 晚到的故障回执：拦截/撤销尚未结算完成的爽约处罚
+    _late_fault_fee_relief(db, mw)
     return impacts
+
+
+def _late_fault_fee_relief(db: Session, mw: MaintenanceWindow) -> None:
+    """故障事实晚于爽约候选到达时的费用纠偏。
+
+    覆盖两类订单：
+    - 已判 NO_SHOW 但处罚尚未闭环（AUTHORIZE 未捕获 / CAPTURE_NOW 尚未形成净扣款）；
+    - 仍 CONFIRMED 但已过爽约时点、运营端稍后才录入故障的订单。
+    已免收/已履约的订单不动；已经成功捕获且保留的，按故障免罚追加退款。
+    """
+    if mw.kind != MaintenanceKind.OUTAGE:
+        return
+    connector = db.get(Connector, mw.connector_id)
+    m_end = _window_end(mw)
+    candidates = db.scalars(
+        select(Reservation).where(
+            Reservation.site_id == connector.site_id,
+            Reservation.status.in_([
+                ReservationStatus.NO_SHOW,
+                ReservationStatus.CONFIRMED,
+                ReservationStatus.NEEDS_RESELECTION,
+                ReservationStatus.MANUAL_CONTACT,
+            ]),
+        )
+    ).all()
+    for r in candidates:
+        if r.payment_mode is None:
+            continue
+        if r.fee_decision in (
+            FeeDecision.WAIVED_FAULT,
+            FeeDecision.WAIVED_FREE_CANCEL,
+            FeeDecision.FULFILLED,
+        ):
+            continue
+        if not _overlap(r.start_at, r.end_at, mw.start_at, m_end):
+            continue
+        # 固定枪口只认本枪故障；池订单未分配枪口，站点内任一枪停用即可能致其无法履约
+        if r.connector_id is not None and r.connector_id != mw.connector_id:
+            continue
+        payments.on_fault_exempt(
+            db, r,
+            f"故障回执晚到：维护窗口 #{mw.id}（{mw.start_at:%H:%M} 起停用）"
+            "覆盖本单履约时段，阻止/撤销尚未结算的爽约处罚",
+        )
 
 
 def recover_maintenance(db: Session, window_id: int, req: MaintenanceRecover) -> MaintenanceWindow:
@@ -288,6 +351,10 @@ def create_service_action(db: Session, req: ServiceActionCreate) -> ServiceActio
         raise HTTPException(422, "费用调整必须提供 amount（负数为补偿、正数为追收）")
     if req.kind == ServiceActionKind.ALTERNATIVE_CONNECTOR and req.target_connector_id is None:
         raise HTTPException(422, "替代枪口必须指定 target_connector_id")
+    if req.kind == ServiceActionKind.SITE_RESCHEDULE and reservation.payment_mode is not None \
+            and reservation.fee_decision in (
+                FeeDecision.WAIVED_FAULT, FeeDecision.WAIVED_FREE_CANCEL, FeeDecision.FULFILLED):
+        raise HTTPException(409, "该预约已有免收/履约结论，无需再做站点改期免罚")
 
     target = (
         db.get(Connector, req.target_connector_id)
@@ -344,6 +411,17 @@ def create_service_action(db: Session, req: ServiceActionCreate) -> ServiceActio
             "order_status": reservation.status.value,
             "note": req.note,
         })
+    elif req.kind == ServiceActionKind.SITE_RESCHEDULE:
+        # 站点主动改期：免罚事由。只追加结论与反向资金流水，绝不删除已成功扣款的历史
+        snapshot_state = _connector_state_snapshot(
+            db, db.get(Connector, reservation.connector_id)
+            if reservation.connector_id else None
+        )
+        if reservation.payment_mode is not None:
+            payments.on_fault_exempt(
+                db, reservation,
+                f"站点主动改期（客服动作），按规则免罚：{req.note or '无备注'}",
+            )
     else:
         snapshot_state = _connector_state_snapshot(
             db, db.get(Connector, reservation.connector_id) if reservation.connector_id else None
@@ -366,4 +444,38 @@ def create_service_action(db: Session, req: ServiceActionCreate) -> ServiceActio
         "target_connector_id": req.target_connector_id,
         "note": req.note,
     })
+
+    # 客服费用更正：只追加一条人工调整流水，原收费依据（规则版本/原流水）原样保留
+    if req.kind == ServiceActionKind.FEE_ADJUSTMENT and req.amount is not None:
+        from decimal import Decimal
+        # 约定 amount 为负=向用户补偿（CREDIT），为正=向用户追收（DEBIT）
+        direction = (LedgerDirection.CREDIT if req.amount < 0
+                     else LedgerDirection.DEBIT)
+        entry = LedgerEntry(
+            reservation_id=reservation.id,
+            attempt_id=None,
+            entry_type=LedgerEntryType.MANUAL_ADJUSTMENT,
+            direction=direction,
+            amount=Decimal(str(abs(req.amount))),
+            status=LedgerStatus.SUCCEEDED,
+            reason="SERVICE_FEE_ADJUSTMENT",
+            rule_version=reservation.fee_rule_version,
+            rule_snapshot=reservation.fee_rule_snapshot or "{}",
+            detail=json.dumps({
+                "service_action_id": action.id,
+                "original_rule_version": reservation.fee_rule_version,
+                "amount_sign": "compensation" if req.amount < 0 else "extra_charge",
+                "note": req.note,
+                "guarantee": "仅追加流水，不删除或改写任何已成功扣款历史",
+            }, ensure_ascii=False, default=str),
+        )
+        entry.settled_at = datetime.now()
+        db.add(entry)
+        db.flush()
+        _add_event(db, reservation, "FEE_MANUAL_ADJUSTMENT_APPENDED", {
+            "service_action_id": action.id,
+            "ledger_entry_id": entry.id,
+            "amount": req.amount,
+            "rule_version": reservation.fee_rule_version,
+        })
     return action

@@ -52,3 +52,49 @@ export const IMPACT_LABELS = {
   MANUAL_CONTACT: '人工联系',
   PROTECTED_CHARGING: '充电中受保护',
 }
+
+export const PAYMENT_MODE_LABELS = {
+  CAPTURE_NOW: '确认即扣 5 元（免收时退款）',
+  AUTHORIZE: '先授权冻结 5 元（爽约才捕获）',
+}
+
+export const FEE_DECISION_LABELS = {
+  PENDING: '待结算',
+  WAIVED_FREE_CANCEL: '免收·提前取消',
+  WAIVED_FAULT: '免收·故障/改期',
+  NO_SHOW_FEE_DUE: '爽约收费 5 元',
+  LATE_CANCEL_FEE_DUE: '晚取消保留 5 元',
+  FULFILLED: '免收·正常履约',
+}
+
+export const LEDGER_TYPE_LABELS = {
+  AUTHORIZATION: '预授权冻结',
+  CAPTURE: '捕获扣款',
+  DIRECT_CHARGE: '直接扣款',
+  VOID: '撤销授权',
+  REFUND: '退款',
+  REVERSAL: '失败冲正',
+  MANUAL_ADJUSTMENT: '人工调整',
+}
+
+export const LEDGER_STATUS_LABELS = {
+  PENDING: '待回执',
+  SUCCEEDED: '成功',
+  FAILED: '失败',
+  REVERSED: '已冲正',
+}
+
+export function feeBadge(decision) {
+  return {
+    PENDING: 'warn',
+    WAIVED_FREE_CANCEL: 'ok',
+    WAIVED_FAULT: 'ok',
+    FULFILLED: 'ok',
+    NO_SHOW_FEE_DUE: 'bad',
+    LATE_CANCEL_FEE_DUE: 'bad',
+  }[decision] || 'muted'
+}
+
+export function ledgerStatusBadge(status) {
+  return { PENDING: 'warn', SUCCEEDED: 'ok', FAILED: 'bad', REVERSED: 'muted' }[status] || 'muted'
+}

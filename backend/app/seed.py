@@ -6,12 +6,16 @@
 
 import json
 from datetime import datetime
+from decimal import Decimal
 
 from .database import engine, SessionLocal
 from .enums import ReservationMode, ReservationStatus
 from .models import (
     Base,
     Connector,
+    FeeRule,
+    GatewayControl,
+    MockWallet,
     Reservation,
     ReservationEvent,
     Site,
@@ -105,6 +109,24 @@ def seed() -> None:
             event_type="CONFIRMED",
             detail=json.dumps({"snapshot": snapshot}, ensure_ascii=False),
         ))
+
+        # ---------- 占位费收费规则 v1（确认时冻结，规则改版只增新版本） ----------
+        rule = FeeRule(
+            version="v1",
+            hold_amount=Decimal("5.00"),
+            free_cancel_minutes=30,
+            no_show_grace_minutes=10,
+            active=True,
+            note="提前30分钟取消免收、开始后超10分钟未到场收5元爽约费、设备故障/站点改期免罚",
+        )
+        db.add(rule)
+
+        # ---------- 模拟支付网关控制面 + 每辆车一个模拟钱包 ----------
+        db.add(GatewayControl(id=1, auto_deliver=True, fail_next=""))
+        for vid in (v1.id, v2.id, v3.id, v4.id):
+            db.add(MockWallet(vehicle_id=vid, balance=Decimal("100.00"),
+                              held_amount=Decimal("0.00")))
+
         db.commit()
 
         print("种子数据完成：")
@@ -112,6 +134,48 @@ def seed() -> None:
         print(f"  车辆: V1 120kW / V2 60kW / V3 无障碍 100kW / V4 150kW（均为 CCS）")
         print(f"  预约: {existing.ref} 锁定 A 枪 {FRIDAY} 18:00-18:30")
         print("  => 18:00-18:10 的 90kW 请求：B 是唯一剩余合格容量")
+        print("  占位费规则 v1：5 元；提前 30 分钟取消免收；开始后超 10 分钟未到场收爽约费；故障/改期免罚")
+        print("  模拟网关默认自动送达成功回执；每辆车预置模拟钱包余额 100 元")
+    finally:
+        db.close()
+
+
+def ensure_fee_baseline() -> None:
+    """非空库（如旧版本升级、已持久化的数据卷）启动时幂等补齐占位费基线。
+
+    只在缺失时创建收费规则 v1、网关控制面与每辆车的模拟钱包，
+    不重置、不改写任何已有业务数据与财务流水。
+    """
+    from sqlalchemy import select
+
+    db = SessionLocal()
+    try:
+        changed = False
+        if db.query(FeeRule).count() == 0:
+            db.add(FeeRule(
+                version="v1",
+                hold_amount=Decimal("5.00"),
+                free_cancel_minutes=30,
+                no_show_grace_minutes=10,
+                active=True,
+                note="提前30分钟取消免收、开始后超10分钟未到场收5元爽约费、设备故障/站点改期免罚",
+            ))
+            changed = True
+        if db.get(GatewayControl, 1) is None:
+            db.add(GatewayControl(id=1, auto_deliver=True, fail_next=""))
+            changed = True
+        for vehicle in db.scalars(select(Vehicle)).all():
+            exists = db.scalars(
+                select(MockWallet).where(MockWallet.vehicle_id == vehicle.id)
+            ).one_or_none()
+            if exists is None:
+                db.add(MockWallet(vehicle_id=vehicle.id,
+                                  balance=Decimal("100.00"),
+                                  held_amount=Decimal("0.00")))
+                changed = True
+        if changed:
+            db.commit()
+            print("已幂等补齐占位费基线（规则 v1 / 网关控制面 / 模拟钱包）。")
     finally:
         db.close()
 

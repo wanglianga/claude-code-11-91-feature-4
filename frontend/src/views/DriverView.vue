@@ -42,6 +42,17 @@
           </select>
         </label>
       </div>
+      <label class="field">
+        <span>占位费收款方式（与充电电量无关，两路线最终应收一致）</span>
+        <select v-model="form.payment_mode">
+          <option value="CAPTURE_NOW">确认即扣 5 元 — 符合免收条件再退款（立刻看到实扣）</option>
+          <option value="AUTHORIZE">先授权冻结 5 元 — 爽约成立才捕获，免收则撤销（占用额度）</option>
+        </select>
+      </label>
+      <p class="muted" style="margin:0 0 10px">
+        收费规则 v1：占位费 5 元；提前 30 分钟取消免收；开始后超 10 分钟未到场计爽约费；
+        设备故障或站点主动改期免罚。确认时冻结规则版本，后续改版不影响本单。
+      </p>
       <div class="row">
         <button @click="search">搜索候选（不构成订单）</button>
         <button class="secondary" @click="confirmBook" :disabled="!searchResult">
@@ -118,7 +129,7 @@
         <table v-if="reservations.length">
           <thead>
             <tr>
-              <th>订单</th><th>车辆/粒度</th><th>时间窗</th><th>枪口</th><th>状态</th><th>操作</th>
+              <th>订单</th><th>车辆/粒度</th><th>时间窗</th><th>枪口</th><th>状态</th><th>占位费</th><th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -141,6 +152,43 @@
                 </details>
               </td>
               <td><span :class="['badge', statusBadge(r.status)]">{{ STATUS_LABELS[r.status] }}</span></td>
+              <td>
+                <div v-if="r.payment_mode">
+                  <div class="muted" style="font-size:11px">
+                    {{ PAYMENT_MODE_LABELS[r.payment_mode] }} · 规则 {{ r.fee_rule_version }}
+                  </div>
+                  <span :class="['badge', feeBadge(r.fee_decision)]">
+                    {{ FEE_DECISION_LABELS[r.fee_decision] || r.fee_decision }}
+                  </span>
+                  <div v-if="r.fee_exempt_reason" class="muted" style="font-size:11px;margin-top:2px">
+                    {{ r.fee_exempt_reason }}
+                  </div>
+                  <div v-if="openReviewCount(r)" class="badge bad" style="margin-top:3px">
+                    {{ openReviewCount(r) }} 笔待人工处理
+                  </div>
+                  <details>
+                    <summary>财务流水（{{ r.ledger_entries.length }}）</summary>
+                    <table class="mini">
+                      <thead><tr><th>类型</th><th>金额</th><th>状态</th><th>依据</th></tr></thead>
+                      <tbody>
+                        <tr v-for="l in r.ledger_entries" :key="l.id">
+                          <td>{{ LEDGER_TYPE_LABELS[l.entry_type] || l.entry_type }}</td>
+                          <td class="mono">¥{{ l.amount }}</td>
+                          <td><span :class="['badge', ledgerStatusBadge(l.status)]">
+                            {{ LEDGER_STATUS_LABELS[l.status] || l.status }}
+                          </span></td>
+                          <td class="muted" style="font-size:11px">{{ l.rule_version }} · {{ l.reason }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <details>
+                      <summary>原收费依据快照</summary>
+                      <pre class="mono" style="white-space:pre-wrap">{{ pretty(r.fee_rule_snapshot) }}</pre>
+                    </details>
+                  </details>
+                </div>
+                <span v-else class="muted">无占位费</span>
+              </td>
               <td>
                 <div class="chip-row">
                   <button v-if="r.status === 'CONFIRMED'" class="small" @click="transition(r, 'arrive')">到站</button>
@@ -181,7 +229,11 @@
 
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
-import { api, MODE_LABELS, newIdempotencyKey, STATUS_LABELS } from '../api.js'
+import {
+  api, MODE_LABELS, newIdempotencyKey, STATUS_LABELS,
+  PAYMENT_MODE_LABELS, FEE_DECISION_LABELS,
+  LEDGER_TYPE_LABELS, LEDGER_STATUS_LABELS, feeBadge, ledgerStatusBadge,
+} from '../api.js'
 
 const vehicles = ref([])
 const sites = ref([])
@@ -198,6 +250,7 @@ const form = reactive({
   duration_minutes: 10,
   min_power_kw: 90,
   mode: 'CONNECTOR',
+  payment_mode: 'CAPTURE_NOW',
 })
 
 onMounted(async () => {
@@ -221,6 +274,7 @@ function payload() {
     duration_minutes: form.duration_minutes,
     min_power_kw: form.min_power_kw,
     mode: form.mode,
+    payment_mode: form.payment_mode,
   }
 }
 
@@ -293,6 +347,9 @@ function gunCode(id) {
     if (c) return c.code
   }
   return '#' + id
+}
+function openReviewCount(r) {
+  return (r.reviews || []).filter((x) => x.status === 'OPEN').length
 }
 function fmt(t) {
   return t ? t.replace('T', ' ').slice(5, 16) : ''

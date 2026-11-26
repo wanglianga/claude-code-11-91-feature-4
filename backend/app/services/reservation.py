@@ -15,9 +15,10 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..enums import ReservationMode, ReservationStatus
+from ..enums import FeeDecision, ReservationMode, ReservationStatus
 from ..models import Reservation, ReservationEvent, Site, Vehicle
 from ..schemas import ConfirmRequest
+from . import fees, payments
 from .capacity import evaluate_site, find_connector_eval
 
 # 咨询锁命名空间（固定常量 + 站点 id / 预约 id）
@@ -31,16 +32,8 @@ def _body_hash(payload: dict) -> str:
     ).hexdigest()
 
 
-def _add_event(db: Session, reservation: Reservation, event_type: str, detail: dict) -> None:
-    event = ReservationEvent(
-        reservation_id=reservation.id,
-        event_type=event_type,
-        detail=json.dumps(detail, ensure_ascii=False, default=str),
-    )
-    reservation.events.append(event)
-    db.add(event)
-    # 显式刷新以生成 id/created_at，保证当次响应即可读到完整事件流
-    db.flush()
+# 兼容既有调用：事件写入统一在 events 模块，保留 _add_event 名称
+from .events import add_event as _add_event  # noqa: E402
 
 
 def _new_ref() -> str:
@@ -149,10 +142,22 @@ def confirm_reservation(db: Session, req: ConfirmRequest) -> Reservation:
         min_power_kw=req.min_power_kw,
         connector_id=connector_id,
         confirmation_snapshot=json.dumps(snapshot, ensure_ascii=False, default=str),
+        payment_mode=req.payment_mode,
     )
     db.add(reservation)
     db.flush()
+
+    # 占位费：冻结“确认生效时”的收费规则版本与完整条款，规则改版不影响本单
+    rule = fees.get_active_rule(db)
+    reservation.fee_rule_version = rule.version
+    reservation.fee_rule_snapshot = json.dumps(
+        fees.rule_snapshot(rule), ensure_ascii=False, default=str
+    )
+    payments.get_or_create_wallet(db, vehicle.id)
     _add_event(db, reservation, "CONFIRMED", {"snapshot": snapshot})
+    # 资金动作（确认即扣 / 预授权冻结）在同一事务内提交；
+    # 回执只推进流水状态，费用结论保持业务事实驱动
+    payments.charge_on_confirm(db, reservation, f"confirm-{reservation.id}")
     return reservation
 
 
@@ -194,28 +199,73 @@ def _transition(db: Session, reservation_id: int, action: str, build) -> Reserva
     return reservation
 
 
-def cancel(db: Session, reservation_id: int) -> Reservation:
+def cancel(db: Session, reservation_id: int, occurred_at: datetime | None = None) -> Reservation:
     def build(r: Reservation) -> None:
+        cancel_at = occurred_at or datetime.now()
         r.status = ReservationStatus.CANCELLED
         # 取消即释放：connector_id 保留用于审计，但容量引擎只统计 HOLDING 状态
         _add_event(db, r, "CANCELLED", {
             "released_connector_id": r.connector_id,
+            "occurred_at": cancel_at,
             "note": "容量已释放，可被新预约使用",
         })
+        # 费用结论由“取消时刻相对开始时刻”的业务事实决定，与支付回执无关
+        if r.payment_mode is not None:
+            if fees.is_free_cancel(r, cancel_at):
+                payments.on_free_cancel(db, r)
+            else:
+                fees.set_decision(
+                    r, FeeDecision.LATE_CANCEL_FEE_DUE,
+                    "不足免费取消时限取消，按规则保留已收占位费 5 元",
+                )
+                _add_event(db, r, "FEE_LATE_CANCEL", {
+                    "decision": FeeDecision.LATE_CANCEL_FEE_DUE.value,
+                    "cancel_at": cancel_at, "rule_version": r.fee_rule_version,
+                })
+                # AUTHORIZE 路线：保留收费需把授权捕获（若授权仍在途，成功回执后补捕获）
+                payments.capture_due_if_authorized(db, r, "LATE_CANCEL_FEE_DUE")
     return _transition(db, reservation_id, "cancel", build)
 
 
-def mark_no_show(db: Session, reservation_id: int) -> Reservation:
+def mark_no_show(db: Session, reservation_id: int, occurred_at: datetime | None = None) -> Reservation:
     def build(r: Reservation) -> None:
-        if datetime.now() < r.start_at:
+        now = occurred_at or datetime.now()
+        if now < r.start_at:
             raise HTTPException(409, "预约开始时间未到，不能标记迟到；如需放弃请取消")
+        if not fees.is_no_show_mature(r, now):
+            mature = fees.no_show_mature_at(r)
+            raise HTTPException(
+                409,
+                f"开始后 {json.loads(r.fee_rule_snapshot or '{}').get('no_show_grace_minutes', 10)}"
+                f" 分钟宽限期内（{mature:%H:%M} 前）未到场不构成爽约，不能收取爽约费",
+            )
         r.status = ReservationStatus.NO_SHOW
-        _add_event(db, r, "NO_SHOW", {"released_connector_id": r.connector_id})
+        _add_event(db, r, "NO_SHOW", {
+            "released_connector_id": r.connector_id, "occurred_at": now,
+        })
+        if r.payment_mode is None:
+            return
+        # 爽约候选成立后仍要先排除免罚事由：宽限期内设备故障 -> 免罚
+        fault = fees.fault_during_grace(db, r)
+        if fault is not None:
+            payments.on_fault_exempt(
+                db, r,
+                f"枪口在宽限期内故障（维护窗口 #{fault.id}，{fault.start_at:%H:%M} 起停用），"
+                "未到场有设备原因，按规则免罚",
+            )
+        else:
+            payments.on_fee_due(
+                db, r,
+                f"开始后超过宽限期仍未到场，且无设备故障/改期免罚事由，"
+                f"按规则收取爽约费 {fees.hold_amount(r):g} 元",
+                "FEE_NO_SHOW_DUE",
+            )
     return _transition(db, reservation_id, "no_show", build)
 
 
-def arrive(db: Session, reservation_id: int) -> Reservation:
+def arrive(db: Session, reservation_id: int, occurred_at: datetime | None = None) -> Reservation:
     def build(r: Reservation) -> None:
+        arrive_at = occurred_at or datetime.now()
         if r.mode == ReservationMode.POOL and r.connector_id is None:
             # 到站分配：在当前真实设备状态下挑一支合格且未锁定的枪
             vehicle = db.get(Vehicle, r.vehicle_id)
@@ -239,21 +289,39 @@ def arrive(db: Session, reservation_id: int) -> Reservation:
                     },
                 )
         r.status = ReservationStatus.ARRIVED
-        _add_event(db, r, "ARRIVED", {"assigned_connector_id": r.connector_id})
+        _add_event(db, r, "ARRIVED", {
+            "assigned_connector_id": r.connector_id, "occurred_at": arrive_at,
+        })
+        # 到站 = 履约事实成立，占位费免收（退款/撤销由支付服务按收款路线处理）
+        if r.payment_mode is not None:
+            payments.on_fulfilled(db, r, "ARRIVED")
     return _transition(db, reservation_id, "arrive", build)
 
 
-def start_charging(db: Session, reservation_id: int) -> Reservation:
+def start_charging(db: Session, reservation_id: int, occurred_at: datetime | None = None) -> Reservation:
     def build(r: Reservation) -> None:
         if r.connector_id is None:
             raise HTTPException(409, "资源池预约尚未分配枪口，无法开始充电")
         r.status = ReservationStatus.CHARGING
-        _add_event(db, r, "CHARGING_STARTED", {"connector_id": r.connector_id})
+        _add_event(db, r, "CHARGING_STARTED", {
+            "connector_id": r.connector_id, "occurred_at": occurred_at or datetime.now(),
+        })
+        # 兼容直接开始充电（未先到站）的情况：同样构成履约事实
+        if r.payment_mode is not None and r.fee_decision in (
+            None, FeeDecision.PENDING,
+        ):
+            payments.on_fulfilled(db, r, "CHARGING_STARTED")
     return _transition(db, reservation_id, "start_charging", build)
 
 
-def complete(db: Session, reservation_id: int) -> Reservation:
+def complete(db: Session, reservation_id: int, occurred_at: datetime | None = None) -> Reservation:
     def build(r: Reservation) -> None:
         r.status = ReservationStatus.COMPLETED
-        _add_event(db, r, "COMPLETED", {"connector_id": r.connector_id})
+        _add_event(db, r, "COMPLETED", {
+            "connector_id": r.connector_id, "occurred_at": occurred_at or datetime.now(),
+        })
+        if r.payment_mode is not None and r.fee_decision in (
+            None, FeeDecision.PENDING,
+        ):
+            payments.on_fulfilled(db, r, "COMPLETED")
     return _transition(db, reservation_id, "complete", build)

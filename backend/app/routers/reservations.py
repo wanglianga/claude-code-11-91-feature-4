@@ -55,7 +55,7 @@ def _transition_endpoint(action: str):
         payload = {"reservation_id": reservation_id, **req.model_dump()}
 
         def work() -> dict:
-            r = fn(db, reservation_id)
+            r = fn(db, reservation_id, occurred_at=req.occurred_at)
             return ReservationOut.model_validate(r).model_dump(mode="json")
 
         try:
